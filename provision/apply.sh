@@ -403,6 +403,9 @@ oset DBBASIC_PACKAGES_DIR "$OS/packages"
 oset NC_DESK_USER "$NC_DESK_USER"
 for f in ENABLE_AI_CHAT ENABLE_TTS ENABLE_STT ENABLE_READER ENABLE_SITE_ROUTES ENABLE_PACKAGE_INSTALLS ENABLE_USER_FILES \
          ENABLE_PASSWORD_LOGIN ENABLE_PERMISSION_ENFORCEMENT ENABLE_WEBDAV; do oset DBBASIC_$f true; done
+# admin routes also take an admin-role session (Scroll signs in over an SSH tunnel), so no
+# client needs the admin token; the desk user can already read that token via nc-voice
+oset DBBASIC_ENABLE_SESSION_ADMIN_GATES true
 oset DBBASIC_COOKIE_SECURE false
 chmod 600 "$(readlink -f $OSENV)"   # root only: systemd reads it before switching to the user
 echo ">> Piper (local text to speech for nc-voice)"

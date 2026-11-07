@@ -114,7 +114,7 @@ The desk user (`dan` here) has no sudo. Everything below runs as that user or as
 | Part | What it can do | Who can use it | Protection |
 |---|---|---|---|
 | `/run/nc-host/send.sock` | push files to connected devices; relay voice on/off and voice events | the desk user | root-owned, group = the desk user, mode 0660 (was 0666: any account) |
-| Object server (127.0.0.1:8001) | the user's records, files, AI keys, notes, tasks | sessions; the admin token | loopback only; data 0700 as the desk user; admin token root-only (0600) |
+| Object server (127.0.0.1:8001) | the user's records, files, AI keys, notes, tasks | sessions; the admin token; admin routes also accept an admin-role session (`DBBASIC_ENABLE_SESSION_ADMIN_GATES`, so Scroll signs in with a password over an SSH tunnel instead of holding the token); API keys never pass the admin routes | loopback only; data 0700 as the desk user; admin token root-only (0600). The desk user can already read the token (see `nc-voice` below), so admin-role sessions add no reach |
 | Sign-in helper (localhost:8009) | a signed-in object server session in the desk's browser | anyone with a one-time code | a code (60 s, single use) is needed; codes come only from `/run/nc-voice/helper.sock` (0600, the desk user); the Host header must be localhost (no DNS rebinding); `next` must be a local path. Record search moved to the socket too. Before: any local process could get a session. |
 | `nc-voice` | everything the controller can do, driven by an AI | the client's 🎙️ | see below |
 | `nc-desk` (controller) | windows, mouse, keys, files in the home folder | the desk user | files only inside home, never overwriting, trash undoable, **hidden files and folders refused** (`~/.ssh`, `~/.config`...) |
