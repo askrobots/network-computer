@@ -134,9 +134,17 @@ def new_session(label, ttl=12 * 3600):
 class ObjectServer:
     def __init__(self):
         self.token = None
+        self.opened = 0.0
 
     def _open_session(self):
         self.token = new_session("nc-voice")
+        self.opened = time.monotonic()
+
+    def _signed_out(self, code):
+        """Whether a refusal means our session ran out. An expired session is no session, so the server
+        answers 403 (an anonymous caller) as well as 401: both sign in again, but a 403 only for a session
+        over a minute old, so a real refusal doesn't open a session per request."""
+        return code == 401 or (code == 403 and time.monotonic() - self.opened > 60)
 
     def call(self, path, body, ctype, timeout=60, retry=True):
         if not self.token:
@@ -148,7 +156,7 @@ class ObjectServer:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.read(), r.headers.get("Content-Type", "")
         except urllib.error.HTTPError as e:
-            if e.code == 401 and retry:
+            if retry and self._signed_out(e.code):
                 self.token = None
                 return self.call(path, body, ctype, timeout, retry=False)
             detail = e.read().decode(errors="replace")
@@ -189,7 +197,7 @@ class ObjectServer:
         except (OSError, urllib.error.HTTPError):
             pass
 
-    def get(self, path, timeout=30):
+    def get(self, path, timeout=30, retry=True):
         if not self.token:
             self._open_session()
         req = urllib.request.Request(OBJ + path, headers={"Authorization": "Bearer " + self.token})
@@ -197,8 +205,9 @@ class ObjectServer:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.load(r)
         except urllib.error.HTTPError as e:
-            if e.code == 401:
+            if retry and self._signed_out(e.code):
                 self.token = None
+                return self.get(path, timeout, retry=False)
             raise RuntimeError(f"{path.split('?')[0]}: HTTP {e.code}") from None
 
     def pref(self, key):
