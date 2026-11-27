@@ -24,7 +24,9 @@ Standard library only. Configuration from the environment:
                         the desk's browser in to the object server and goes there; C is
                         a one-time code (60 s) from the helper socket
   NC_HELPER_SOCKET      default /run/nc-voice/helper.sock, the desk user's only (0600):
-                        GET /code, GET /url?next=/talk, GET /search?q=...
+                        GET /code, GET /url?next=/talk, GET /search?q=...,
+                        POST /ask (text=...): a typed request, handled like a spoken one
+                        (the Rolltop bar's "Ask")
 
 In the object server: every turn is logged with source "voice" (shell_commands,
 ai_usage), every desktop action as its own shell_commands row, and the AI may
@@ -993,6 +995,8 @@ class Voice:
                     self.stream_command(wav[1], wav[2])
                 elif isinstance(wav, tuple) and wav[0] == "remark":
                     self.remark(wav[1], wav[2])
+                elif isinstance(wav, tuple) and wav[0] == "typed":
+                    self.typed(wav[1])
                 else:
                     self.handle(wav)
             except Exception as e:  # keep listening whatever went wrong
@@ -1038,6 +1042,14 @@ class Voice:
             except Exception as e:   # no review, no action without the user
                 return "ask", f"couldn't check it ({e})"
         return "no", f"unknown action {kind}"
+
+    def typed(self, text):
+        """A typed request (the Rolltop bar's Ask): like a spoken one, without speech to text."""
+        event("heard", text)
+        if self.pending:
+            self.answer_pending(text)
+        else:
+            self.task(text, lambda name: None)
 
     def handle(self, wav):
         t = [("start", time.monotonic())]
@@ -1429,6 +1441,18 @@ class Helper(http.server.BaseHTTPRequestHandler):
             return self.reply(json.dumps(search_records(q.get("q", [""])[0])), "application/json")
         self.send_error(404)
 
+    def do_POST(self):
+        u = urllib.parse.urlsplit(self.path)
+        if u.path != "/ask" or ASKER is None:
+            return self.send_error(404)
+        n = int(self.headers.get("Content-Length") or 0)
+        form = urllib.parse.parse_qs(self.rfile.read(min(n, 16384)).decode(errors="replace"))
+        text = form.get("text", [""])[0].strip()[:2000]
+        if not text:
+            return self.send_error(400, "text needed")
+        ASKER.utterances.put(("typed", text))
+        self.reply(json.dumps({"queued": True}), "application/json")
+
     def reply(self, body, ctype):
         b = body.encode()
         self.send_response(200)
@@ -1466,6 +1490,7 @@ class UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer)
 
 
 SEARCHER = None   # the voice's object server session, shared with the launcher
+ASKER = None      # the Voice, for typed requests from the helper socket
 
 
 def serve_signin():
@@ -1866,8 +1891,9 @@ def main():
     threading.Thread(target=serve_signin, daemon=True).start()
     threading.Thread(target=serve_helper, daemon=True).start()
     v = Voice()
-    global SEARCHER
+    global SEARCHER, ASKER
     SEARCHER = v.obj
+    ASKER = v
     threading.Thread(target=notifications, args=(v.obj,), daemon=True).start()
     threading.Thread(target=reminder_loop, args=(v,), daemon=True).start()
     if v.talkback:
