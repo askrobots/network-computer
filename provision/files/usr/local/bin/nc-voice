@@ -28,7 +28,35 @@ Standard library only. Configuration from the environment:
                         POST /ask (text=...): a typed request, handled like a spoken one
                         (the Rolltop bar's "Ask"); GET /status: the model, whether it is
                         listening, and today's AI cost (the Rolltop top bar's AI chip);
-                        POST /listen: listen for one phrase, as the client's 🎙️ button does
+                        POST /listen: listen for one phrase, as the client's 🎙️ button does.
+                        For Rolltop's assistant panel (see "plans" below, in Voice):
+                        POST /ask (text=..., plan=1, tag=T): a request typed in the panel.
+                          What it would change comes back as a plan and waits for Go;
+                          looking and reading run at once; the answer is shown, not spoken.
+                          T comes back on the "heard" event, so the panel knows its own.
+                        POST /go (id=P): do the plan. Go is the person's yes for the steps
+                          they saw; each step is checked again as it runs, and one the
+                          check refuses is never done. 404 no such plan, 409 not waiting.
+                        POST /cancel (id=P): drop a waiting plan; nothing was changed.
+                        POST /undo (id=P): undo what can be undone of a plan that ran: an
+                          app's edit through that app's own "undo" action, a window
+                          layout through Rolltop's. The rest is named as not undoable,
+                          as it was in the plan before Go.
+                        POST /answer (answer=yes|no): the answer to a question asked out loud.
+                        GET /events?since=N&wait=S: what happened after event N (the last
+                          200 are kept, numbered from 1 as they happen): {"events":
+                          [{id, at, kind, text, ...}], "last", "boot", "state", "pending":
+                          {"question"} or null, "plan": the waiting plan or null}. Kinds:
+                          state, heard (typed, tag), said, did, error (plan and step when
+                          it was a plan's step), plan (plan: {id, title, state: wait|run|
+                          done|stopped|cancelled|undone, said, steps: [{n, text, tool, arg,
+                          verdict: run|ask|no, why, undo: app|windows|"", reads, state,
+                          result}]}) and meta (role: reply|check, model, where: cloud|
+                          local, cents or null). wait: hold the answer up to S seconds
+                          (25 at most) until there is something new. "boot" changes when
+                          nc-voice starts again (the numbers start again too).
+                        The bodies are forms (a=b&c=d) or JSON objects; Content-Length is
+                        read, chunked bodies are not.
 
 In the object server: every turn is logged with source "voice" (shell_commands,
 ai_usage), every desktop action as its own shell_commands row, and the AI may
@@ -46,6 +74,7 @@ import math
 import os
 import queue
 import re
+import shutil
 import socket
 import socketserver
 import subprocess
@@ -144,10 +173,82 @@ def add_usage(model, usage):
         pass
 
 
-def event(kind, text=""):
+# Every event (state, heard, said, did, error) goes to the client's transcript
+# through nc-host, as it always did, and is also kept here: the last 200,
+# numbered from 1 as they happen, for the helper socket's GET /events (Rolltop's
+# assistant panel shows them). Two kinds are kept only here: "plan" (a plan as
+# it stands now) and "meta" (which model answered, where it runs, what it cost).
+EVENTS = collections.deque(maxlen=200)
+EVENTS_NEW = threading.Condition()
+EVENT_SEQ = [0]
+
+
+def record(kind, text="", **more):
+    """Keeps an event for GET /events and wakes whoever waits for one."""
+    with EVENTS_NEW:
+        EVENT_SEQ[0] += 1
+        e = {"id": EVENT_SEQ[0], "at": round(time.time(), 1), "kind": kind, "text": text, **more}
+        EVENTS.append(e)
+        EVENTS_NEW.notify_all()
+    return e
+
+
+def events_since(since, wait=0):
+    """-> (the events after number [since], the last number). With [wait], holds on up
+    to that many seconds for something new. A number from before we started again
+    (higher than any of ours) gets everything we have."""
+    with EVENTS_NEW:
+        if wait > 0 and since <= EVENT_SEQ[0]:
+            EVENTS_NEW.wait_for(lambda: EVENT_SEQ[0] > since, timeout=wait)
+        last = EVENT_SEQ[0]
+        if since > last:
+            since = 0
+        return [e for e in EVENTS if e["id"] > since], last
+
+
+LOCAL_PROVIDERS = ("ollama", "local", "llama", "llamacpp", "vllm", "lmstudio")
+
+
+def where_runs(model):
+    """ "cloud" or "local", from the model's provider ("anthropic:claude-sonnet-5")."""
+    provider = model.partition(":")[0].lower() if ":" in model else ""
+    return "local" if provider in LOCAL_PROVIDERS else "cloud"
+
+
+# What the object server answers when the person has stored no key for a service:
+# "/api/ai/chat: No anthropic key stored. Set one with PUT /identity/users/…/service-keys."
+# (the path in front is ours: ObjectServer.call puts it there).
+NO_KEY = re.compile(r"^(/api/[\w./-]+): No ([\w.-]+) key stored\.")
+SERVER_PATH = re.compile(r"^/api/[\w./-]+: (?=\S)")
+NO_KEY_FOR = {
+    "/api/ai/chat": "This desk has no AI key yet, so the assistant can't answer.",
+    "/api/stt": "This desk has no key for understanding speech yet, so the assistant can't hear what is said.",
+    "/api/tts": "This desk has no key for speaking yet, so the assistant can't answer out loud.",
+}
+
+
+def plain_error(text):
+    """An error as a person is told it (the transcript, Rolltop's panel). Our own are
+    in plain words already. The object server's are written for whoever runs it: a
+    missing key is said plainly, and any other loses the path in front ("/api/read:
+    "). Everything else is left as it is. The log keeps what the server said."""
+    m = NO_KEY.match(text)
+    if m:
+        return (NO_KEY_FOR.get(m.group(1)) or f"This desk has no {m.group(2)} key yet, so that can't be done."
+                ) + " Add one in the desk's settings."
+    return SERVER_PATH.sub("", text, count=1)
+
+
+def event(kind, text="", **more):
+    """[more]: kept with the event for GET /events (which plan's step it was, that a
+    request was typed); nc-host gets the kind and the text, as before. An error is
+    logged as it came and told in plain words (plain_error)."""
     if kind == "state":
         STATE["state"] = text
     log(f"{kind}: {text}")
+    if kind == "error":
+        text = plain_error(text)
+    record(kind, text, **more)
     try:
         c = UnixHTTP(SOCK, timeout=5)
         c.request("POST", "/voice/event", json.dumps({"kind": kind, "text": text}),
@@ -212,7 +313,10 @@ class ObjectServer:
         data, _ = self.call("/api/stt", wav, "audio/wav")
         return json.loads(data).get("text", "").strip()
 
-    def chat(self, message, history, system, attachments=None, model=None, tools=None):
+    def chat(self, message, history, system, attachments=None, model=None, tools=None, role=""):
+        """[role]: "reply" (an answer to the person) or "check" (the second look at one
+        of its actions): those are told to GET /events as a "meta" event, with the
+        model, where it runs and what the object server priced the turn at."""
         req = {"message": message, "model": model or MODEL, "system": system, "history": history,
                "source": "voice", "session_id": SESSION_ID}
         if tools:
@@ -222,7 +326,12 @@ class ObjectServer:
         body = json.dumps(req).encode()
         data, _ = self.call("/api/ai/chat", body, "application/json", timeout=90)
         d = json.loads(data)
-        add_usage(d.get("model") or model or MODEL, d.get("usage"))
+        asked = model or MODEL
+        add_usage(d.get("model") or asked, d.get("usage"))
+        if role:
+            cost = (d.get("usage") or {}).get("cost_cents")
+            record("meta", "", role=role, model=str(d.get("model") or asked).rpartition(":")[2],
+                   where=where_runs(asked), cents=cost if isinstance(cost, (int, float)) else None)
         return d.get("reply", "")
 
     def upload(self, name, data, ctype):
@@ -340,9 +449,41 @@ def open_windows():
     titles = []
     for line in out.splitlines():
         parts = line.split(None, 3)
-        if len(parts) == 4 and parts[3] not in ("Desktop", "xfce4-panel"):
+        # (Rolltop's own: its bar, top bar, dock and assistant panel are not windows to work in)
+        if len(parts) == 4 and parts[3] not in ("Desktop", "xfce4-panel") and not parts[3].startswith("Rolltop "):
             titles.append(parts[3])
     return titles
+
+
+# Rolltop (the desk's shell, when it is installed) lays windows out itself and can
+# take a layout back: rolltop-bar arrange|snap|undo, the same words its keyboard
+# shortcuts use. It answers with what it did; exit 3 when it heard and couldn't.
+ROLLTOP = {"at": None, "there": False}
+LAYOUTS = ("side_by_side", "three_columns", "focus", "grid")
+SNAPS = {"left": "left-half", "right": "right-half", "max": "max", "top-left": "top-left",
+         "top-right": "top-right", "bottom-left": "bottom-left", "bottom-right": "bottom-right", "back": "back"}
+
+
+def has_rolltop():
+    """Whether this desk has Rolltop (looked for again each minute: it may come later)."""
+    if ROLLTOP["at"] is None or time.monotonic() - ROLLTOP["at"] > 60:
+        ROLLTOP["there"] = bool(shutil.which("rolltop-bar"))
+        ROLLTOP["at"] = time.monotonic()
+    return ROLLTOP["there"]
+
+
+def rolltop(*words):
+    """One of Rolltop's window actions; returns what Rolltop says it did."""
+    try:
+        r = desk("rolltop-bar", *words, timeout=15)
+    except OSError:
+        raise RuntimeError("Rolltop isn't on this desk") from None
+    out = (r.stdout or "").strip()
+    if r.returncode == 3:
+        raise RuntimeError(out or "Rolltop couldn't do that")
+    if r.returncode:
+        raise RuntimeError((r.stderr or out).strip() or "Rolltop isn't running on this desk")
+    return out or "windows: " + " ".join(words)
 
 
 def installed_apps():
@@ -562,6 +703,21 @@ def act(a, scale=None):
     if kind == "arrange":
         r = nc_desk("arrange", a.get("window", ""), a.get("how", ""))
         return f"{a.get('how')}: {r['window']}"
+    if kind == "windows":   # Rolltop's own: its names (windows.arrange, windows.snap), its Undo
+        what = str(a.get("action") or "arrange")
+        if what == "arrange":
+            layout = str(a.get("layout", ""))
+            if layout not in LAYOUTS:
+                raise RuntimeError("windows arrange: " + ", ".join(LAYOUTS))
+            return rolltop("arrange", layout)
+        if what == "snap":
+            to = str(a.get("to", ""))
+            if to not in SNAPS:
+                raise RuntimeError("windows snap: " + ", ".join(SNAPS))
+            return rolltop("snap", SNAPS[to])
+        if what == "undo":
+            return rolltop("undo")
+        raise RuntimeError("windows: arrange, snap or undo")
     # mouse: coordinates are in the last screenshot's pixels, so no screenshot, no click
     if kind in ("click", "drag") and scale is None:
         raise RuntimeError("look first: clicking needs a screenshot from this request")
@@ -695,6 +851,33 @@ earlier: the user opens and closes things themselves. Files are in ~/Desktop and
 ~/Documents. Web searches: open https://duckduckgo.com/?q=... . Speech recognition makes
 mistakes: guess the likely meaning."""
 
+# Added to the action list on a desk that runs Rolltop (has_rolltop).
+ROLLTOP_ACTIONS = """
+This desk runs Rolltop, which lays windows out itself. For more than one window prefer
+these to "arrange":
+  {"do": "windows", "action": "arrange", "layout": "side_by_side|three_columns|focus|grid"}
+                   lay out every window open on this workspace (focus: one big, the rest
+                   beside it). Only places change; no window is closed.
+  {"do": "windows", "action": "snap", "to": "left|right|max|top-left|top-right|bottom-left|bottom-right|back"}
+                   the window in front to that half, quarter or the whole screen; back is
+                   its own size and place
+  {"do": "windows", "action": "undo"}   the windows back where they were before the last layout"""
+
+# Added for a request typed in Rolltop's assistant panel (POST /ask with plan=1).
+PLAN_MODE = """
+This request was typed in the desk's assistant panel, and they are reading it: "say" is
+shown there, not spoken, so it may be a few plain sentences. Nothing that changes anything
+happens until they press Go: the actions you send that change something are shown to them
+as a numbered plan and run only after Go. Looking and reading run at once (look, ls, find,
+read_page, news, weather, streams, stream_listen, stream_look, an app's reading actions).
+So send the whole plan in one reply when you can, in the order to do it, and say what it
+would do, not that it is done. With such actions add "plan": "<a few words naming the
+plan>" to your reply. If you must look or read first, do only that with "more": true, and
+plan in your next reply. After Go you get the results as usual when "more" is true; more
+changes then are a new plan that waits for Go again. The panel shows in screenshots (along
+the right edge of the screen; over most of it on a phone): it is not one of their windows;
+never click or type in it."""
+
 WITH_SCREENSHOT = """[A screenshot of the screen right now is attached ({w}x{h} pixels; mouse
 coordinates are in these pixels). Answer or act from it. Look again only after actions
 that change the screen.]"""
@@ -756,15 +939,18 @@ def reminder_loop(voice):
 STYLE_CACHE = {"at": 0, "text": ""}
 
 
-def style():
-    """The user's own rules for how the voice talks (object server pref voice_style)."""
+def style(plan=False):
+    """The instructions for a request: the action list (with Rolltop's where there is
+    Rolltop; with plan mode for a request typed in its panel), then the user's own
+    rules for how the voice talks (object server pref voice_style)."""
+    system = SYSTEM + (ROLLTOP_ACTIONS if has_rolltop() else "") + (PLAN_MODE if plan else "")
     if time.monotonic() - STYLE_CACHE["at"] > 20:
         STYLE_CACHE["text"] = OBJ_FOR_ACTIONS.pref("voice_style") if OBJ_FOR_ACTIONS else ""
         STYLE_CACHE["at"] = time.monotonic()
     t = STYLE_CACHE["text"].strip()
     if not t:
-        return SYSTEM
-    return SYSTEM + "\n\nHow this user wants you to talk (follow it over the defaults above; " \
+        return system
+    return system + "\n\nHow this user wants you to talk (follow it over the defaults above; " \
                     "the JSON format still applies):\n" + t
 
 
@@ -862,7 +1048,7 @@ def parse_reply(reply):
 # app (click, drag, type, keys) get a quick second look from another model,
 # which sees the user's words and exactly what is about to happen. Trash, and
 # anything the reviewer is unsure of, is asked of the user out loud.
-SAFE = {"open_app", "switch", "close", "arrange", "open", "print", "search", "look", "ls", "mkdir", "device",
+SAFE = {"open_app", "switch", "close", "arrange", "windows", "open", "print", "search", "look", "ls", "mkdir", "device",
         "move", "copy", "scroll", "read_page", "find", "note", "set_style", "remind",
         "cancel_reminder", "weather", "news", "radio", "streams", "stream_look", "stream_listen",
         "stream_watch", "stream_record"}
@@ -915,7 +1101,160 @@ def describe(a):
     return json.dumps(a)
 
 
-# ---------- listening ----------# ---------- listening ----------
+# ---------- plans (requests typed in Rolltop's assistant panel) ----------
+# What only looks or reads. Typed in the panel, these run at once; every other
+# action is a step of a plan, shown first and done after Go.
+READS = {"look", "stream_look", "ls", "read_page", "find", "weather", "news", "streams", "stream_listen"}
+
+
+def changes(a):
+    """Whether an action changes anything, anywhere."""
+    kind = a.get("do")
+    if kind == "app":   # the app says which of its actions only read
+        return APP_EFFECTS.get((str(a.get("app", "")).lower(), a.get("action"))) != "read"
+    if kind == "weather":
+        return bool(a.get("place"))   # the place is kept
+    return kind not in READS
+
+
+def undo_of(a):
+    """How a step can be taken back: "app" (the app's own undo action, when it has
+    one, for an edit of the open document), "windows" (Rolltop's undo of a layout),
+    or "": it can't be, and the plan says so before Go."""
+    kind = a.get("do")
+    if kind == "app":
+        name, action = str(a.get("app", "")).lower(), a.get("action")
+        if action != "undo" and APP_EFFECTS.get((name, action)) == "edit" and (name, "undo") in APP_EFFECTS:
+            return "app"
+    if kind == "windows" and str(a.get("action") or "arrange") == "arrange":
+        return "windows"
+    return ""
+
+
+def label(a):
+    """A plan's step in a person's words ("Open Firefox"); describe() says the rest."""
+    kind = a.get("do")
+    g = lambda k, d="": str(a.get(k) or d)
+    several = lambda v: ", ".join([v] if isinstance(v, str) else [str(x) for x in v or []])
+    if kind == "open_app":
+        return f"Open {g('app')}"
+    if kind == "switch":
+        return f"Switch to {g('window')}"
+    if kind == "close":
+        return f"Close the window {g('window')}"
+    if kind == "arrange":
+        return f"Move the window {g('window')}: {g('how')}"
+    if kind == "windows":
+        what = g("action", "arrange")
+        if what == "arrange":
+            return "Arrange the windows: " + g("layout").replace("_", " ")
+        if what == "snap":
+            return ("Put the window in front back at its own size and place" if g("to") == "back"
+                    else "Snap the window in front: " + g("to").replace("-", " "))
+        return "Put the windows back where they were"
+    if kind == "open":
+        return f"Open {g('target')}"
+    if kind == "print":
+        return f"Print {g('path')} on your device"
+    if kind == "type":
+        t = g("text")
+        return "Type " + json.dumps(t if len(t) <= 60 else t[:60] + "…", ensure_ascii=False)
+    if kind == "keys":
+        return f"Press {g('keys')}"
+    if kind in ("click", "drag"):
+        return f"{kind.capitalize()} {g('what', 'on the screen')}"
+    if kind == "scroll":
+        return f"Scroll {g('direction', 'down')}"
+    if kind == "ls":
+        return f"List {g('path', '~')}"
+    if kind == "mkdir":
+        return f"Make the folder {g('path')}"
+    if kind in ("move", "copy"):
+        return f"{kind.capitalize()} {several(a.get('from'))} to {g('to')}"
+    if kind == "trash":
+        return "Move to Trash: " + several(a.get("paths"))
+    if kind == "read_page":
+        return f"Read {g('url')}"
+    if kind == "find":
+        return f"Search your records for {g('query')!r}"
+    if kind == "note":
+        t = g("text")
+        return "Save a note: " + (t if len(t) <= 60 else t[:60] + "…")
+    if kind == "remind":
+        return f"Set a reminder for {g('at')}: {g('text')}"
+    if kind == "cancel_reminder":
+        return f"Cancel the reminder about {g('text')}"
+    if kind == "set_style":
+        return "Change how I talk" if g("text") else "Go back to my usual way of talking"
+    if kind == "radio":
+        return "Stop the radio" if a.get("stop") else f"Play {g('play')} on the radio"
+    if kind == "weather":
+        return f"Set where you are to {g('place')}" if a.get("place") else "Read the weather"
+    if kind == "news":
+        return "Read the headlines"
+    if kind == "device":
+        return f"Lay the desk out for {g('for')}"
+    if kind == "search":
+        return f"Open the search bar with {g('query')!r}"
+    if kind == "dictate":
+        return "Start dictation: what you say is typed where the cursor is"
+    if kind == "stream_watch":
+        return f"Open the live stream {g('name')} on the screen"
+    if kind == "stream_record":
+        return f"{'Keep' if a.get('on', True) else 'Stop keeping'} the live stream {g('name')} on the desk's disk"
+    if kind == "app":
+        return f"{g('app').capitalize()}: {g('action').replace('_', ' ')}"
+    d = describe(a)
+    return d[:1].upper() + d[1:]
+
+
+def tool_of(a):
+    """-> (the action's name as a tool, its arguments in short): the small print
+    under a plan's step ("writer.insert_text", '{"text": "Dear Tom..."}')."""
+    kind = a.get("do")
+    if kind == "app":
+        args = a.get("args") if isinstance(a.get("args"), dict) else {}
+        return f"{str(a.get('app', '')).lower()}.{a.get('action')}", (json.dumps(args, ensure_ascii=False)[:160] if args else "")
+    if kind == "windows":
+        what = str(a.get("action") or "arrange")
+        return f"windows.{what}", str(a.get("layout" if what == "arrange" else "to") or "") if what != "undo" else ""
+    rest = {k: v for k, v in a.items() if k != "do"}
+    if len(rest) == 1 and isinstance(next(iter(rest.values())), (str, int, float)):
+        return str(kind), str(next(iter(rest.values())))[:160]
+    return str(kind), (json.dumps(rest, ensure_ascii=False)[:160] if rest else "")
+
+
+def plan_name(reply):
+    """The few words the model named its plan with ("plan": "..."), or ""."""
+    m = re.search(r'"plan"\s*:\s*("(?:[^"\\]|\\.)*")', reply)
+    try:
+        return str(json.loads(m.group(1))).strip()[:80] if m else ""
+    except ValueError:
+        return ""
+
+
+YES = r"yes|yeah|yep|sure|ok|okay|do it|go|go ahead|please do|confirm"
+NO = r"no|nope|don't|do not|stop|cancel|never mind"
+
+
+def plan_word(text):
+    """ "go" or "cancel" when that is all [text] says ("yes", "go ahead", "cancel"), for
+    a plan that is waiting; None for anything longer: that is a new request."""
+    t = re.sub(r"[\W_]+", " ", text).strip().lower()
+    if re.fullmatch(rf"(?:(?:{YES}) ?)+(?:please)?", t):
+        return "go"
+    if re.fullmatch(rf"(?:{NO})(?: thanks| thank you)?", t.replace("don t", "don't")):
+        return "cancel"
+    return None
+
+
+def step_list(steps):
+    """ "step 2", "steps 1 and 3", "steps 1, 2 and 4"."""
+    ns = [str(st["n"]) for st in steps]
+    return ("step " + ns[0]) if len(ns) == 1 else "steps " + ", ".join(ns[:-1]) + " and " + ns[-1]
+
+
+# ---------- listening ----------
 
 def rms(frame):
     s = array.array("h", frame)
@@ -947,6 +1286,9 @@ class Voice:
         self.utterances = queue.Queue()
         self.history = []
         self.pending = None   # actions waiting for the user's yes or no
+        self.held = None      # the plan waiting for Go (one at a time), with what it needs to go on
+        self.plans = collections.OrderedDict()   # the last few plans by id: the waiting one, and those that ran (Undo)
+        self.plan_seq = 0
         self.dictating = False   # dictation: what is heard is typed, not acted on
         self.dict_fresh = True   # at the start of a line: no space in front
         self.reply_stream = None   # the live stream a request came from (its answer goes back there)
@@ -1038,7 +1380,12 @@ class Voice:
                 elif isinstance(wav, tuple) and wav[0] == "remark":
                     self.remark(wav[1], wav[2])
                 elif isinstance(wav, tuple) and wav[0] == "typed":
-                    self.typed(wav[1])
+                    self.typed(*wav[1:])
+                elif isinstance(wav, tuple) and wav[0] in ("go", "cancel", "undo"):
+                    event("state", "thinking")
+                    getattr(self, wav[0])(wav[1])
+                elif isinstance(wav, tuple) and wav[0] == "answer":
+                    self.answer(wav[1])
                 else:
                     self.handle(wav)
             except Exception as e:  # keep listening whatever went wrong
@@ -1077,7 +1424,7 @@ class Voice:
         if kind in REVIEW:
             try:
                 r = self.obj.chat(f"User asked: {request!r}\nFocused window: {window!r}\n"
-                                  f"About to: {describe(a)}", [], REVIEWER, model=REVIEW_MODEL)
+                                  f"About to: {describe(a)}", [], REVIEWER, model=REVIEW_MODEL, role="check")
                 d = json.loads(re.search(r"\{.*\}", r, re.S).group(0))
                 v = d.get("verdict")
                 return ({"ok": "run", "ask": "ask", "no": "no"}.get(v, "ask"), d.get("reason", ""))
@@ -1085,13 +1432,25 @@ class Voice:
                 return "ask", f"couldn't check it ({e})"
         return "no", f"unknown action {kind}"
 
-    def typed(self, text):
-        """A typed request (the Rolltop bar's Ask): like a spoken one, without speech to text."""
-        event("heard", text)
+    def typed(self, text, plan=False, tag=""):
+        """A typed request: like a spoken one, without speech to text. With [plan] it
+        was typed in Rolltop's assistant panel: what it would change waits for Go, and
+        the answer is shown there, not spoken ("plans", below). [tag]: the panel's own
+        mark for this request, given back on the "heard" event."""
+        event("state", "thinking")
+        event("heard", text, typed=True, **({"tag": tag} if tag else {}))
         if self.pending:
             self.answer_pending(text)
-        else:
-            self.task(text, lambda name: None)
+        elif not self.plan_answer(text):
+            self.task(text, lambda name: None, plan=plan)
+
+    def plan_answer(self, text):
+        """ "yes" or "cancel", said or typed while a plan waits, is its Go or its Cancel.
+        True when [text] was that."""
+        word = plan_word(text) if self.held else None
+        if word:
+            (self.go if word == "go" else self.cancel)(self.held["plan"]["id"])
+        return bool(word)
 
     def handle(self, wav):
         t = [("start", time.monotonic())]
@@ -1111,7 +1470,7 @@ class Voice:
             return
         if self.pending:
             self.answer_pending(text)
-        else:
+        elif not self.plan_answer(text):
             self.task(text, mark)
         steps = " ".join(f"{n} {b - a:.2f}" for (_, a), (n, b) in zip(t, t[1:]))
         log(f"timing: {steps}")
@@ -1165,83 +1524,319 @@ class Voice:
         except Exception:
             pass
 
-    def task(self, text, mark, attach=None, note=""):
+    def task(self, text, mark, attach=None, note="", plan=False):
         """One request, in up to MAX_STEPS rounds of think, act, (look). [attach]:
-        a picture that goes with the request from the start (a stream's frame)."""
-        turns = list(self.history[-12:])
-        message, scale, final = text + (f"\n{note}" if note else "") + "\n\n" + context(), None, ""
-        for step in range(MAX_STEPS):
+        a picture that goes with the request from the start (a stream's frame).
+        [plan]: typed in Rolltop's assistant panel (see "plans", below)."""
+        self.drop_plan()   # a plan still waiting was for the desk as it was before this
+        run = {"text": text, "turns": list(self.history[-12:]), "scale": None, "final": "", "step": 0,
+               "plan": plan, "mark": mark}
+        self.rounds(run, text + (f"\n{note}" if note else "") + "\n\n" + context(), attach)
+
+    def rounds(self, run, message, attach=None):
+        """Asks the model and does what it answers, round after round, until it has
+        finished ([message] None: nothing more to ask), or a question to the user or
+        a plan holds the rest: then [run] is kept, and go() comes back here."""
+        text, mark = run["text"], run["mark"]
+        while message is not None:
+            step = run["step"]
+            run["step"] += 1
             try:
-                reply = self.obj.chat(message, turns, style(), attachments=attach)
+                reply = self.obj.chat(message, run["turns"], style(run["plan"]), attachments=attach, role="reply")
             finally:
                 if attach:
                     self.obj.delete_file(attach[0])
             mark(f"ai{step + 1}")
             say, actions, more = parse_reply(reply)
-            turns += [{"role": "user", "content": message.split("\n\n[Desktop right now")[0]},
-                      {"role": "assistant", "content": reply}]
-            final = say or final
-            if say:
+            run["turns"] += [{"role": "user", "content": message.split("\n\n[Desktop right now")[0]},
+                             {"role": "assistant", "content": reply}]
+            run["final"] = say or run["final"]
+            if say and run["plan"]:
+                event("said", say)   # read in the panel, not spoken
+            elif say:
                 self.speak(say, mark, on_start=lambda say=say: event("said", say))
-            results, look, look_stream = [], False, ""
+            done = self.do_actions(run, actions, more, plan_name(reply))
+            if done is None:
+                return
+            message, attach = self.next_message(run, *done)
+        self.history += [{"role": "user", "content": text},
+                         {"role": "assistant", "content": json.dumps({"say": run["final"]})}]
+
+    def do_actions(self, run, actions, more, title=""):
+        """Does one round's actions. -> (results, more, look, look_stream), or None when
+        the rest is held: for the user's yes or no, or (typed in the panel) as a plan."""
+        text, scale = run["text"], run["scale"]
+        results, look, look_stream = [], False, ""
+        window = (open_windows() or [""])[0]
+        for i, a in enumerate(actions):
+            if a.get("do") == "look":
+                look = True
+                continue
+            if a.get("do") == "stream_look":   # a picture of a live stream, next step
+                look_stream = str(a.get("name", ""))
+                continue
+            if run["plan"] and changes(a):
+                # from here on it is a plan: this action and whatever follows it wait for Go
+                rest = [x for x in actions[i:] if x.get("do") not in ("look", "stream_look")]
+                look = look or any(x.get("do") == "look" for x in actions[i:])
+                look_stream = next((str(x.get("name", "")) for x in actions[i:] if x.get("do") == "stream_look"), look_stream)
+                steps = self.plan_steps(text, rest, window)
+                if any(st["verdict"] != "no" for st in steps):
+                    self.hold_plan(run, rest, steps, title, results, more, look, look_stream)
+                    return None
+                for x, st in zip(rest, steps):   # the check refused every one: nothing to show a plan of
+                    event("error", f"didn't {describe(x)}: {st['why']}")
+                    results.append(f"{describe(x)}: refused by the safety check ({st['why']})")
+                break
+            if a.get("do") == "dictate":
+                self.start_dictation()
+                results.append("dictation on")
+                continue
+            verdict, why = self.approve(text, a, window)
+            if verdict == "ask":
+                self.ask(text, actions[i:], why, scale)
+                return None
+            if verdict == "no":
+                event("error", f"didn't {describe(a)}: {why}")
+                results.append(f"{describe(a)}: refused by the safety check ({why})")
+                continue
+            try:
+                done = act(a, scale)
+                event("did", done if len(done) <= 300 else done[:300] + "…")   # the model gets it all
+                self.obj.log_action(text, done)
+                results.append(done)
+            except Exception as e:
+                event("error", str(e))
+                results.append(f"{describe(a)}: failed ({e})")
+        return results, more, look, look_stream
+
+    def next_message(self, run, results, more, look, look_stream):
+        """After a round's actions: -> (the next message for the model, its picture), or
+        (None, None) when the request is finished."""
+        if not (more or look or look_stream):
+            return None, None
+        if run["step"] >= MAX_STEPS:
+            event("error", f"stopped after {MAX_STEPS} steps")
+            return None, None
+        time.sleep(0.5)   # let the screen settle
+        message = ("[Results: " + ("; ".join(results) or "none") + "]")
+        attach = None
+        if look:
+            event("did", "👁 looked at the screen")
+            try:
+                shot, run["scale"], (iw, ih) = screenshot()
+            except Exception as e:
+                event("error", f"couldn't see the screen: {e}")
+                return None, None
+            attach = [self.obj.upload("screen.jpg", shot, "image/jpeg")]
+            message += "\n" + WITH_SCREENSHOT.format(w=iw, h=ih)
+        elif look_stream:
+            try:
+                jpg = desk_run(["nc-stream", "look", look_stream])
+                with open(jpg, "rb") as f:
+                    attach = [self.obj.upload("stream.jpg", f.read(), "image/jpeg")]
+                os.remove(jpg)
+                event("did", f"👁 looked at the stream {look_stream}")
+                message += f"\n[Attached: a picture of the live stream {look_stream} as it is now. It is a camera or broadcast, not the desk's screen: describe it, never click on it.]"
+            except Exception as e:
+                message += f"\n[Could not see the stream {look_stream}: {e}]"
+        return message + "\n\n" + context(), attach
+
+    # ---------- plans ----------
+    # A request typed in Rolltop's assistant panel (POST /ask with plan=1) changes
+    # nothing until the person presses Go. Looking and reading run at once (READS,
+    # and an app's actions it calls "read"). From the first action of a round that
+    # changes something, that action and the rest of the round are held as a plan:
+    # each step in a person's words, with what approve() says of it (run, ask, no)
+    # and whether it can be undone. The panel shows it (a "plan" event).
+    #   Go (POST /go): the person's yes for the steps they saw, as "yes" is for a
+    #     question asked out loud. Each step is still checked again just before it
+    #     runs, with the desk as it is then. "no" never runs, and nothing after a
+    #     step that was refused or failed runs either (they were planned on its
+    #     having worked). A step the plan showed as plain that the check now wants
+    #     asked about ("ask") was not what they said yes to: it and the steps after
+    #     it are planned again, and wait for another Go. Then the request goes on
+    #     as it would have: if the model wanted more rounds, the next round's
+    #     changes are a new plan.
+    #   Cancel (POST /cancel), or a new request: the plan is dropped, nothing changed.
+    #   Undo (POST /undo), after it ran: what can be undone is, last step first: an
+    #     app's edit through that app's own "undo" action (if it declares one), a
+    #     window layout through Rolltop's. The rest is named as not undoable.
+    # One plan waits at a time. Nothing here is spoken: the panel is read.
+
+    def plan_steps(self, request, actions, window):
+        """A plan's steps for the panel, one for each action."""
+        steps = []
+        for n, a in enumerate(actions, 1):
+            if a.get("do") == "dictate":
+                verdict, why = "run", ""
+            else:
+                verdict, why = self.approve(request, a, window)
+            tool, arg = tool_of(a)
+            steps.append({"n": n, "text": label(a), "tool": tool, "arg": arg, "verdict": verdict, "why": why,
+                          "undo": undo_of(a), "reads": not changes(a), "state": "refused" if verdict == "no" else "",
+                          "result": ""})
+        # Rolltop takes back one layout, the last: an earlier one in the same plan can't be undone
+        layouts = [st for st in steps if st["undo"] == "windows"]
+        for st in layouts[:-1]:
+            st["undo"] = ""
+        return steps
+
+    def hold_plan(self, run, actions, steps, title, results, more, look, look_stream):
+        self.plan_seq += 1
+        text = run["text"]
+        p = {"id": f"p{self.plan_seq}", "title": title or (text if len(text) <= 60 else text[:60] + "…"),
+             "state": "wait", "said": "", "steps": steps}
+        self.held = {"plan": p, "run": run, "actions": actions, "results": results, "more": more,
+                     "look": look, "look_stream": look_stream, "shown": None}
+        self.plans[p["id"]] = self.held
+        while len(self.plans) > 20:
+            self.plans.popitem(last=False)
+        self.show_plan(self.held)
+
+    def show_plan(self, h):
+        """Tells the panel how a plan stands now (a copy: it is read on other threads)."""
+        h["shown"] = json.loads(json.dumps(h["plan"]))
+        record("plan", h["plan"]["title"], plan=h["shown"])
+
+    def go(self, pid):
+        """Go: does a waiting plan's steps, then goes on with the request."""
+        h = self.plans.get(pid)
+        if not h or h["plan"]["state"] != "wait":
+            return
+        self.held = None
+        p, run, results = h["plan"], h["run"], h["results"]
+        text = run["text"]
+        p["state"] = "run"
+        self.show_plan(h)
+        stopped = ""
+        for i, (a, st) in enumerate(zip(h["actions"], p["steps"])):
+            if st["verdict"] == "no":   # refused when it was planned, and shown so
+                results.append(f"{describe(a)}: refused by the safety check ({st['why']})")
+                continue
+            if stopped:
+                st["state"] = "skipped"
+                continue
+            here = {"plan": pid, "step": st["n"]}
             window = (open_windows() or [""])[0]
-            for i, a in enumerate(actions):
-                if a.get("do") == "look":
-                    look = True
-                    continue
-                if a.get("do") == "stream_look":   # a picture of a live stream, next step
-                    look_stream = str(a.get("name", ""))
-                    continue
+            verdict, why = ("run", "") if a.get("do") == "dictate" else self.approve(text, a, window)
+            if verdict == "ask" and st["verdict"] != "ask":
+                # not what they said yes to: this step and the rest are planned again
+                for later in p["steps"][i:]:
+                    if later["verdict"] != "no":
+                        later["state"] = "skipped"
+                p["state"] = "stopped"
+                p["said"] = (f"Stopped before step {st['n']}: it needs your OK now" + (f" ({why})" if why else "")
+                             + ". What is left is planned again below.")
+                self.show_plan(h)
+                rest = h["actions"][i:]
+                again = self.plan_steps(text, rest, window)
+                again[0].update(verdict="ask", why=why, state="")   # as the check just said, whatever it says next
+                self.hold_plan(run, rest, again, p["title"], results, h["more"], h["look"], h["look_stream"])
+                return
+            if verdict == "no":
+                st.update(state="refused", verdict="no", why=why)
+                event("error", f"didn't {describe(a)}: {why}", **here)
+                results.append(f"{describe(a)}: refused by the safety check ({why})")
+                stopped = f"Stopped at step {st['n']}: the safety check refused it ({why})."
+                self.show_plan(h)
+                continue
+            st["state"] = "run"
+            self.show_plan(h)
+            try:
                 if a.get("do") == "dictate":
                     self.start_dictation()
-                    results.append("dictation on")
-                    continue
-                verdict, why = self.approve(text, a, window)
-                if verdict == "ask":
-                    self.ask(text, actions[i:], why, scale)
-                    return
-                if verdict == "no":
-                    event("error", f"didn't {describe(a)}: {why}")
-                    results.append(f"{describe(a)}: refused by the safety check ({why})")
-                    continue
-                try:
-                    done = act(a, scale)
-                    event("did", done if len(done) <= 300 else done[:300] + "…")   # the model gets it all
-                    self.obj.log_action(text, done)
-                    results.append(done)
-                except Exception as e:
-                    event("error", str(e))
-                    results.append(f"{describe(a)}: failed ({e})")
-            if not (more or look or look_stream):
-                break
-            if step == MAX_STEPS - 1:
-                event("error", f"stopped after {MAX_STEPS} steps")
-                break
-            time.sleep(0.5)   # let the screen settle
-            message = ("[Results: " + ("; ".join(results) or "none") + "]")
-            attach = None
-            if look:
-                event("did", "👁 looked at the screen")
-                try:
-                    shot, scale, (iw, ih) = screenshot()
-                except Exception as e:
-                    event("error", f"couldn't see the screen: {e}")
-                    break
-                attach = [self.obj.upload("screen.jpg", shot, "image/jpeg")]
-                message += "\n" + WITH_SCREENSHOT.format(w=iw, h=ih)
-            elif look_stream:
-                try:
-                    jpg = desk_run(["nc-stream", "look", look_stream])
-                    with open(jpg, "rb") as f:
-                        attach = [self.obj.upload("stream.jpg", f.read(), "image/jpeg")]
-                    os.remove(jpg)
-                    event("did", f"👁 looked at the stream {look_stream}")
-                    message += f"\n[Attached: a picture of the live stream {look_stream} as it is now. It is a camera or broadcast, not the desk's screen: describe it, never click on it.]"
-                except Exception as e:
-                    message += f"\n[Could not see the stream {look_stream}: {e}]"
-            message += "\n\n" + context()
-        self.history += [{"role": "user", "content": text},
-                         {"role": "assistant", "content": json.dumps({"say": final})}]
+                    done = "dictation on"
+                else:
+                    done = act(a, run["scale"])
+                st.update(state="done", result=done if len(done) <= 300 else done[:300] + "…")
+                event("did", st["result"], **here)
+                self.obj.log_action(text, done + " (you pressed Go)")
+                results.append(done)
+            except Exception as e:
+                why = plain_error(str(e))   # on the plan's card as in the event
+                st.update(state="failed", result=why[:300])
+                event("error", str(e), **here)
+                results.append(f"{describe(a)}: failed ({e})")
+                stopped = f"Stopped at step {st['n']}: {why[:200]}."
+            self.show_plan(h)
+        skipped = [st["text"] for st in p["steps"] if st["state"] == "skipped"]
+        if skipped:
+            results.append("not done after that: " + "; ".join(skipped))
+        ran = [st for st in p["steps"] if st["state"] == "done" and not st["reads"]]
+        cant = [st for st in ran if not st["undo"]]
+        can = [st for st in ran if st["undo"]]
+        p["state"] = "stopped" if stopped else "done"
+        p["said"] = (stopped or "Done.") + (
+            "" if not cant else " This can't be undone from here." if not can
+            else f" Undo takes back {step_list(can)}; not {step_list(cant)}.")
+        self.show_plan(h)
+        self.rounds(run, *self.next_message(run, results, h["more"], h["look"], h["look_stream"]))
+
+    def cancel(self, pid, why=""):
+        """Cancel: drops a waiting plan. Nothing was changed."""
+        h = self.plans.get(pid)
+        if not h or h["plan"]["state"] != "wait":
+            return
+        if self.held is h:
+            self.held = None
+        p, run = h["plan"], h["run"]
+        p["state"] = "cancelled"
+        p["said"] = f"Cancelled: {why}. Nothing was changed." if why else "Cancelled. Nothing was changed."
+        self.show_plan(h)
+        # the model is told, so "do it after all" a moment later makes sense to it
+        self.history += [{"role": "user", "content": run["text"] + "\n[They saw your plan and cancelled it: nothing was changed.]"},
+                         {"role": "assistant", "content": json.dumps({"say": run["final"]})}]
+
+    def drop_plan(self):
+        """A new request while a plan waits: that plan is cancelled."""
+        if self.held:
+            self.cancel(self.held["plan"]["id"], "you asked for something else")
+
+    def undo(self, pid):
+        """Undo: takes back what can be taken back of a plan that ran, last step first."""
+        h = self.plans.get(pid)
+        if not h or h["plan"]["state"] not in ("done", "stopped"):
+            return
+        p, undone, cant = h["plan"], [], []
+        for a, st in reversed(list(zip(h["actions"], p["steps"]))):
+            if st["state"] != "done" or st["reads"]:
+                continue
+            here = {"plan": pid, "step": st["n"]}
+            if not st["undo"]:
+                cant.append(st)
+                continue
+            try:
+                if st["undo"] == "app":
+                    nc_desk("app", str(a.get("app", "")).lower(), "undo", "{}", timeout=60)
+                else:
+                    rolltop("undo")
+                st["state"] = "undone"
+                undone.append(st)
+                event("did", f"undid: {st['text']}", **here)
+                self.obj.log_action(h["run"]["text"], f"undid: {st['text']}")
+            except Exception as e:
+                st["result"] = f"couldn't undo it: {str(e)[:200]}"
+                cant.append(st)
+                event("error", f"couldn't undo {st['text']}: {e}", **here)
+        undone.reverse()
+        cant.reverse()
+        if undone:
+            p["state"] = "undone"
+        p["said"] = ("Undone: it is back as it was." if undone and not cant
+                     else f"Undone: {step_list(undone)}. Can't be undone: {step_list(cant)}." if undone
+                     else "Nothing here could be undone.")
+        self.show_plan(h)
+        self.history += [{"role": "user", "content": f"[They pressed Undo on your plan \"{p['title']}\".]"},
+                         {"role": "assistant", "content": json.dumps({"say": p["said"]})}]
+
+    def answer(self, word):
+        """The panel's Yes or No to a question that was asked out loud."""
+        if not self.pending:
+            event("error", "nothing was waiting for an answer")
+            return
+        event("heard", word, typed=True)
+        self.answer_pending(word)
 
     def stream_command(self, name, wav):
         """ "hey desk ..." said on a live stream: done as if said here, answered there."""
@@ -1289,7 +1884,7 @@ class Voice:
         what = describe(actions[0])
         q = f"Should I {what}?" + (f" ({why})" if why else "") + (
             " Say: hey desk, yes. Or: hey desk, no." if self.reply_stream else " Say yes or no.")
-        self.pending = {"request": request, "actions": actions, "scale": scale}
+        self.pending = {"request": request, "actions": actions, "scale": scale, "question": q}
         event("did", f"❓ waiting for your OK: {what}")
         self.speak(q, on_start=lambda: event("said", q))
         self.start(once=True)   # listen for the answer, even in one-phrase mode
@@ -1484,32 +2079,90 @@ class Helper(http.server.BaseHTTPRequestHandler):
         if u.path == "/status":
             provider, _, name = MODEL.partition(":")
             return self.reply(json.dumps({"model": name or MODEL, "provider": provider if name else "",
-                                          "where": "cloud", "state": STATE["state"],
+                                          "where": where_runs(MODEL), "state": STATE["state"],
                                           "today": usage_today()}), "application/json")
+        if u.path == "/events":
+            try:
+                since = int(q.get("since", ["0"])[0])
+                wait = max(0.0, min(float(q.get("wait", ["0"])[0]), 25.0))
+            except ValueError:
+                return self.fail(400, "since and wait are numbers")
+            events, last = events_since(since, wait)
+            v = ASKER
+            pending, held = (v.pending, v.held) if v is not None else (None, None)
+            return self.reply(json.dumps({
+                "events": events, "last": last, "boot": SESSION_ID, "state": STATE["state"],
+                "pending": {"question": pending.get("question", "")} if pending else None,
+                "plan": held["shown"] if held else None}), "application/json")
         self.send_error(404)
+
+    def body(self):
+        """The request's fields: a form (a=b&c=d) or a JSON object."""
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(min(n, 16384)).decode(errors="replace")
+        if raw.lstrip().startswith("{"):
+            try:
+                d = json.loads(raw)
+                return {k: str(v) for k, v in d.items()} if isinstance(d, dict) else {}
+            except ValueError:
+                return {}
+        return {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
 
     def do_POST(self):
         u = urllib.parse.urlsplit(self.path)
-        if u.path == "/listen" and ASKER is not None:
-            ASKER.start(once=True)
-            return self.reply(json.dumps({"listening": True}), "application/json")
-        if u.path != "/ask" or ASKER is None:
+        v = ASKER
+        if v is None or u.path not in ("/listen", "/ask", "/go", "/cancel", "/undo", "/answer"):
             return self.send_error(404)
-        n = int(self.headers.get("Content-Length") or 0)
-        form = urllib.parse.parse_qs(self.rfile.read(min(n, 16384)).decode(errors="replace"))
-        text = form.get("text", [""])[0].strip()[:2000]
-        if not text:
-            return self.send_error(400, "text needed")
-        ASKER.utterances.put(("typed", text))
+        if u.path == "/listen":
+            v.start(once=True)
+            return self.reply(json.dumps({"listening": True}), "application/json")
+        form = self.body()
+        if u.path == "/ask":
+            text = form.get("text", "").strip()[:2000]
+            if not text:
+                return self.send_error(400, "text needed")
+            plan = form.get("plan", "") in ("1", "true", "True")
+            v.utterances.put(("typed", text, plan, form.get("tag", "")[:40]))
+            return self.reply(json.dumps({"queued": True, "plan": plan}), "application/json")
+        if u.path == "/answer":
+            word = form.get("answer", "").strip().lower()
+            if word not in ("yes", "no"):
+                return self.fail(400, "answer: yes or no")
+            if not v.pending:
+                return self.fail(409, "nothing is waiting for an answer")
+            v.utterances.put(("answer", word))
+            return self.reply(json.dumps({"queued": True}), "application/json")
+        # the panel's Go, Cancel and Undo: checked here, done in their turn by the worker
+        h = v.plans.get(form.get("id", ""))
+        if h is None:
+            return self.fail(404, "no such plan")
+        state = h["plan"]["state"]
+        if state not in (("done", "stopped") if u.path == "/undo" else ("wait",)):
+            return self.fail(409, f"that plan is {state}", state=state)
+        v.utterances.put((u.path[1:], h["plan"]["id"]))
         self.reply(json.dumps({"queued": True}), "application/json")
+
+    def fail(self, code, message, **more):
+        b = json.dumps({"error": message, **more}).encode()
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+        except OSError:
+            pass
 
     def reply(self, body, ctype):
         b = body.encode()
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(b)))
-        self.end_headers()
-        self.wfile.write(b)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+        except OSError:   # whoever asked has gone (a panel closed while it waited for events)
+            pass
 
     def address_string(self):
         return "helper"
