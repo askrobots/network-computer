@@ -1,0 +1,53 @@
+#!/bin/sh
+# The desk's desktop session: Xfce, or Rolltop where it is installed.
+#   nc-session                    start the chosen one (nc-desktop.service runs this)
+#   nc-session use rolltop|xfce   choose it for this desk; it starts the next time the
+#                                 desktop does (restarting it closes every window, so
+#                                 that is left to you: systemctl restart nc-desktop)
+#   nc-session which              which one is chosen, and which one is running
+# The choice is kept per desk, as the desk's user, in ~/.config/nc/session (on the
+# desk volume, so it outlasts a rebuild). Xfce unless Rolltop was chosen.
+# A Rolltop session that ends within half a minute three times running is not
+# started a fourth time: Xfce starts instead, so a broken install can't leave
+# the desk without a desktop. Choosing again (nc-session use rolltop) clears that.
+CHOICE=${XDG_CONFIG_HOME:-$HOME/.config}/nc/session
+FAILS=${XDG_CACHE_HOME:-$HOME/.cache}/nc/session-fails
+ROLLTOP_SESSION=/usr/local/bin/rolltop-session
+
+chosen() { c=$(cat "$CHOICE" 2>/dev/null | tr -dc a-z); [ "$c" = rolltop ] && echo rolltop || echo xfce; }
+
+case "$1" in
+  use)
+    [ "$(id -un)" = root ] && exec nc-as-user "$0" "$@"
+    case "$2" in
+      rolltop) [ -x "$ROLLTOP_SESSION" ] || { echo "Rolltop isn't installed on this desk."; exit 1; } ;;
+      xfce) command -v startxfce4 >/dev/null || { echo "Xfce isn't installed on this desk."; exit 1; } ;;
+      *) echo "usage: nc-session use rolltop|xfce"; exit 2 ;;
+    esac
+    mkdir -p "$(dirname "$CHOICE")" && echo "$2" > "$CHOICE" && rm -f "$FAILS"
+    echo "This desk will start $2 the next time its desktop starts."
+    exit 0 ;;
+  which)
+    now=none
+    pgrep -x rolltop-session >/dev/null && now=rolltop
+    pgrep -x xfce4-session >/dev/null && now=xfce
+    [ "$(id -un)" = root ] && { . /etc/nc/env 2>/dev/null; H=$(getent passwd "${NC_DESK_USER:-user}" | cut -d: -f6); CHOICE=$H/.config/nc/session; }
+    echo "chosen: $(chosen); running: $now"
+    exit 0 ;;
+  "") ;;
+  *) echo "usage: nc-session [use rolltop|xfce | which]"; exit 2 ;;
+esac
+
+if [ "$(chosen)" = rolltop ] && [ -x "$ROLLTOP_SESSION" ]; then
+  n=$(cat "$FAILS" 2>/dev/null | tr -dc 0-9); n=${n:-0}
+  if [ "$n" -lt 3 ]; then
+    t=$(date +%s)
+    "$ROLLTOP_SESSION"; rc=$?
+    mkdir -p "$(dirname "$FAILS")"
+    if [ $(( $(date +%s) - t )) -lt 30 ]; then echo $((n + 1)) > "$FAILS"; else rm -f "$FAILS"; fi
+    echo "nc-session: the Rolltop session ended (exit $rc)" >&2
+    exit "$rc"
+  fi
+  echo "nc-session: the Rolltop session ended at once $n times: starting Xfce instead (nc-session use rolltop to try again)" >&2
+fi
+exec startxfce4

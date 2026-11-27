@@ -3,11 +3,26 @@
 # provisioning. Safe to run again.
 [ "$(id -un)" = root ] && exec nc-as-user "$0" "$@"
 q() { xfconf-query -c xfce4-keyboard-shortcuts "$@"; }
-# Alt+Space: the search and launch bar; the window menu moves to Shift+Alt+Space
-q -p '/xfwm4/custom/<Alt>space' -r 2>/dev/null
-q -p '/xfwm4/custom/<Shift><Alt>space' -n -t string -s popup_menu_key 2>/dev/null || q -p '/xfwm4/custom/<Shift><Alt>space' -s popup_menu_key
-q -p '/commands/custom/<Alt>space' -n -t string -s nc-launch 2>/dev/null || q -p '/commands/custom/<Alt>space' -s nc-launch
-echo "shortcuts: Alt+Space search and launch; Shift+Alt+Space window menu"
+if pgrep -u "$(id -u)" -x rolltop-session >/dev/null; then
+  # the Rolltop session (nc-session) sets its own keys as it starts
+  echo "shortcuts: Rolltop's (set by rolltop-session)"
+else
+  # Alt+Space: the search and launch bar; the window menu moves to Shift+Alt+Space
+  q -p '/xfwm4/custom/<Alt>space' -r 2>/dev/null
+  q -p '/xfwm4/custom/<Shift><Alt>space' -n -t string -s popup_menu_key 2>/dev/null || q -p '/xfwm4/custom/<Shift><Alt>space' -s popup_menu_key
+  q -p '/commands/custom/<Alt>space' -n -t string -s nc-launch 2>/dev/null || q -p '/commands/custom/<Alt>space' -s nc-launch
+  # back from a Rolltop session: Xfce's own Alt+Tab, Super+arrows free, edge wrapping on
+  if [ "$(q -p '/commands/custom/<Alt>Tab' 2>/dev/null)" = "rolltop-bar switch" ]; then
+    q -p '/commands/custom/<Alt>Tab' -r; q -p '/commands/custom/<Shift><Alt>Tab' -r 2>/dev/null
+    q -p '/xfwm4/custom/<Alt>Tab' -n -t string -s cycle_windows_key 2>/dev/null || q -p '/xfwm4/custom/<Alt>Tab' -s cycle_windows_key
+    q -p '/xfwm4/custom/<Alt><Shift>Tab' -n -t string -s cycle_reverse_windows_key 2>/dev/null || q -p '/xfwm4/custom/<Alt><Shift>Tab' -s cycle_reverse_windows_key
+    for k in Left Right Up Down; do
+      case "$(q -p "/commands/custom/<Super>$k" 2>/dev/null)" in rolltop-bar*) q -p "/commands/custom/<Super>$k" -r ;; esac
+    done
+    xfconf-query -c xfwm4 -p /general/wrap_windows -s true 2>/dev/null
+  fi
+  echo "shortcuts: Alt+Space search and launch; Shift+Alt+Space window menu"
+fi
 
 # an Object Server icon on the desktop, once (the user may delete it), marked
 # trusted so Xfce opens it without the "untrusted launcher" question

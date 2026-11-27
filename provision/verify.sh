@@ -101,7 +101,7 @@ if [ -n "$NC_KEYBOARD" ]; then
   check "desktop layout is $NC_KEYBOARD" sh -c 'v=${NC_KEYBOARD#*:}; [ "$v" = "$NC_KEYBOARD" ] && v=""; DISPLAY=:0 setxkbmap -query | grep -q "^layout: *${NC_KEYBOARD%%:*}" && { [ -z "$v" ] || DISPLAY=:0 setxkbmap -query | grep -q "^variant: *$v"; }'
 fi
 echo "desktop user"
-check "desktop runs as '$NC_DESK_USER', not root" sh -c 'pgrep -u "$NC_DESK_USER" -x xfce4-session && ! pgrep -u root -x xfce4-session'
+check "desktop runs as '$NC_DESK_USER', not root" sh -c 'pgrep -u "$NC_DESK_USER" -x "xfce4-session|rolltop-session" && ! pgrep -u root -x "xfce4-session|rolltop-session"'
 if ls /dev/disk/by-id/scsi-0DO_Volume_desk-* >/dev/null 2>&1; then
   echo "desk"
   check "desk mounted at /desk"            mountpoint -q /desk

@@ -115,7 +115,7 @@ echo ">> memory: earlyoom stops the biggest runaway before the desk locks up"
 # Never the desk's own services, the desktop or ssh; builds and browser tabs first.
 cat > /etc/default/earlyoom <<'EOF'
 # network-computer (provision/apply.sh): act at 5% memory and 10% swap left
-EARLYOOM_ARGS="-m 5 -s 10 -r 3600 --avoid ^(nc-host|nc-rendezvous|sshd|Xorg|xfce4-session|xfwm4|xfce4-panel|systemd|pulseaudio|ffmpeg)$ --prefer ^(dart|dartaotruntime|gen_snapshot|flutter|clang|ld|WebKitWebProces|Isolated.Web.Co|Web.Content)$"
+EARLYOOM_ARGS="-m 5 -s 10 -r 3600 --avoid ^(nc-host|nc-rendezvous|sshd|Xorg|xfce4-session|xfwm4|xfce4-panel|rolltop|rolltop-session|systemd|pulseaudio|ffmpeg)$ --prefer ^(dart|dartaotruntime|gen_snapshot|flutter|clang|ld|WebKitWebProces|Isolated.Web.Co|Web.Content)$"
 EOF
 systemctl enable earlyoom >/dev/null 2>&1; systemctl restart earlyoom
 
@@ -457,7 +457,10 @@ systemctl daemon-reload
 for s in xorg desktop audio rendezvous host object-server object-daemon voice streams; do
   was=$(echo "$BEFORE" | awk -v s=$s '$1==s{print $2}')
   now=$(echo "$AFTER"  | awk -v s=$s '$1==s{print $2}')
-  if [ "$was" != "$now" ] && systemctl is-active --quiet nc-$s; then
+  if [ "$was" != "$now" ] && [ $s = desktop ] && systemctl is-active --quiet nc-desktop; then
+    # restarting the desktop closes every window someone has open: left to them
+    echo "   nc-desktop changed: it takes effect when the desktop next starts (systemctl restart nc-desktop closes every window)"
+  elif [ "$was" != "$now" ] && systemctl is-active --quiet nc-$s; then
     echo "   nc-$s changed, restarting"
     systemctl restart nc-$s
     # the host captures from pulse; give it a fresh start after audio restarts

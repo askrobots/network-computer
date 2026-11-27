@@ -64,8 +64,9 @@ func setTimezone(tz string) {
 		return
 	}
 	log.Printf("timezone: %s (from the client)", tz)
-	// the taskbar clock reads the zone when it starts
-	exec.Command("nc-as-user", "xfce4-panel", "-r").Start()
+	// Xfce's taskbar clock reads the zone when it starts (a Rolltop session has
+	// no xfce4-panel, and Rolltop's clock follows the zone by itself)
+	exec.Command("nc-as-user", "sh", "-c", "pgrep -u \"$(id -u)\" -x xfce4-panel >/dev/null && exec xfce4-panel -r").Start()
 }
 
 // launch opens (or closes) the desk's search and launch bar, for the client's

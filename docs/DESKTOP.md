@@ -272,6 +272,19 @@ when you come back. Voice sees the device ("device: phone (touch)") and can set
 a layout ("set this up for my phone"); that choice holds until you connect from
 a different kind of device. The dbbasic apps follow the same signal.
 
+## Xfce or Rolltop, per desk (2026-11-27)
+
+`nc-desktop.service` runs `nc-session`, which starts the desk's chosen desktop: Xfce (the
+default), or Rolltop where it is installed (`/usr/local/bin/rolltop-session`; Rolltop is built
+and shipped separately).
+
+- `nc-session use rolltop|xfce` sets the choice, kept in `~/.config/nc/session`. It applies the
+  next time the desktop starts: restarting it closes every window, so provisioning never does
+  that by itself.
+- `nc-session which` shows the choice and what is running.
+- If a Rolltop session ends within half a minute three times in a row, Xfce starts instead.
+- `nc-as-user` finds either session. Back in Xfce, `nc-session-setup` puts Xfce's keys back.
+
 ## 5. Your session comes back
 
 Windows, terminal sessions (`tmux` on the desk) and Firefox tabs restored after a rebuild,
