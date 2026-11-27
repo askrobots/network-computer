@@ -26,7 +26,9 @@ Standard library only. Configuration from the environment:
   NC_HELPER_SOCKET      default /run/nc-voice/helper.sock, the desk user's only (0600):
                         GET /code, GET /url?next=/talk, GET /search?q=...,
                         POST /ask (text=...): a typed request, handled like a spoken one
-                        (the Rolltop bar's "Ask")
+                        (the Rolltop bar's "Ask"); GET /status: the model, whether it is
+                        listening, and today's AI cost (the Rolltop top bar's AI chip);
+                        POST /listen: listen for one phrase, as the client's 🎙️ button does
 
 In the object server: every turn is logged with source "voice" (shell_commands,
 ai_usage), every desktop action as its own shell_commands row, and the AI may
@@ -106,7 +108,45 @@ class UnixHTTP(http.client.HTTPConnection):
         self.sock = s
 
 
+STATE = {"state": "off"}   # the last state shown (listening, thinking, off...), for /status
+USAGE_FILE = os.environ.get("NC_VOICE_USAGE", "/run/nc-voice/usage.json")
+
+
+def usage_today():
+    """Today's AI use through nc-voice: {day, cents, calls, unpriced, last_model}."""
+    day = time.strftime("%Y-%m-%d")
+    try:
+        with open(USAGE_FILE) as f:
+            u = json.load(f)
+        if u.get("day") == day:
+            return u
+    except (OSError, ValueError):
+        pass
+    return {"day": day, "cents": 0, "calls": 0, "unpriced": 0, "last_model": ""}
+
+
+def add_usage(model, usage):
+    """Adds one chat turn's priced cost (the object server prices it: usage.cost_cents)."""
+    u = usage_today()
+    u["calls"] += 1
+    c = (usage or {}).get("cost_cents")
+    if isinstance(c, (int, float)):
+        u["cents"] += c
+    else:
+        u["unpriced"] += 1
+    u["last_model"] = model or u.get("last_model", "")
+    try:
+        tmp = USAGE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(u, f)
+        os.replace(tmp, USAGE_FILE)
+    except OSError:
+        pass
+
+
 def event(kind, text=""):
+    if kind == "state":
+        STATE["state"] = text
     log(f"{kind}: {text}")
     try:
         c = UnixHTTP(SOCK, timeout=5)
@@ -181,7 +221,9 @@ class ObjectServer:
             req["attachments"] = attachments
         body = json.dumps(req).encode()
         data, _ = self.call("/api/ai/chat", body, "application/json", timeout=90)
-        return json.loads(data).get("reply", "")
+        d = json.loads(data)
+        add_usage(d.get("model") or model or MODEL, d.get("usage"))
+        return d.get("reply", "")
 
     def upload(self, name, data, ctype):
         """Store a file as the user's; returns its id (chat attachments are file ids)."""
@@ -1439,10 +1481,18 @@ class Helper(http.server.BaseHTTPRequestHandler):
             return self.reply(signin_url(nxt) if safe_next(nxt) else "", "text/plain")
         if u.path == "/search":
             return self.reply(json.dumps(search_records(q.get("q", [""])[0])), "application/json")
+        if u.path == "/status":
+            provider, _, name = MODEL.partition(":")
+            return self.reply(json.dumps({"model": name or MODEL, "provider": provider if name else "",
+                                          "where": "cloud", "state": STATE["state"],
+                                          "today": usage_today()}), "application/json")
         self.send_error(404)
 
     def do_POST(self):
         u = urllib.parse.urlsplit(self.path)
+        if u.path == "/listen" and ASKER is not None:
+            ASKER.start(once=True)
+            return self.reply(json.dumps({"listening": True}), "application/json")
         if u.path != "/ask" or ASKER is None:
             return self.send_error(404)
         n = int(self.headers.get("Content-Length") or 0)
